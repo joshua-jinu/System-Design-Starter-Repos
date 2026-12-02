@@ -250,3 +250,28 @@ incident-retrieval-repair/
 ├── README.md                      ← this file — update with your decisions
 └── package.json                   ← npm scripts — do not edit
 ```
+
+
+## Retrieval-Model Decisions
+
+### Decision 1: Embedding storage and ANN indexing
+Spec said: Each incident's text is split into chunks, each chunk is embedded into a 1,536-dimension vector, and chunks are searched by similarity using an HNSW ANN index (`vector_cosine_ops`).
+Schema decided: Enabled `CREATE EXTENSION IF NOT EXISTS vector;` and stored `embedding` as `vector(1536) NOT NULL` in `incident_chunks`, indexed with `idx_incident_chunks_embedding` (`USING hnsw (embedding vector_cosine_ops)`).
+Reason: Storing embeddings as `TEXT` prevents vector distance operators and ANN indexing from working. The pgvector `vector(1536)` type enforces exact dimensionality and enables fast approximate nearest-neighbor cosine similarity search at query time.
+
+### Decision 2: Foreign key and ON DELETE CASCADE
+Spec said: `incident_id` must be `BIGINT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE`, with a B-tree index `idx_incident_chunks_incident_id` on `incident_id`.
+Schema decided: Changed `incident_id` from `INTEGER` to `BIGINT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE` (matching `incidents.id` `BIGSERIAL`) and added `idx_incident_chunks_incident_id`.
+Reason: A chunk is derived data that has no meaning without its parent incident. `ON DELETE CASCADE` ensures deleting an incident automatically cleans up its chunks without leaving orphans, and the B-tree index keeps cascade deletes and re-embedding lookups fast.
+
+### Decision 3: Denormalised filter metadata
+Spec said: Chunks are searched by similarity with relational filters (hybrid retrieval), requiring `team_id BIGINT NOT NULL` and `severity TEXT NOT NULL` on `incident_chunks`.
+Schema decided: Added `team_id BIGINT NOT NULL` and `severity TEXT NOT NULL` directly to `incident_chunks`.
+Reason: Denormalising `team_id` and `severity` onto `incident_chunks` allows hybrid vector + metadata filtering in a single table scan/index lookup without joining back to `incidents` for every candidate chunk.
+
+## Rejected Shape
+
+### Shape: Single `incidents.embedding` column
+What it was: `ALTER TABLE incidents ADD COLUMN embedding TEXT;` — storing a single embedding vector directly on the `incidents` table.
+Why rejected: Incident descriptions are often long, multi-paragraph texts covering symptoms, logs, root cause, and resolution. Forcing the entire incident into one vector violates chunking and retrieval granularity.
+What would break: A single embedding per incident dilutes semantic signal across unrelated sections (and risks exceeding embedding model token limits), so specific symptom or resolution matches get averaged out and retrieval quality degrades.
